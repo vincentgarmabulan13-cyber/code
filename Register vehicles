@@ -1,0 +1,657 @@
+gawin mo ngang automatic ang pag generate ng QR CODE at pag successfull register vehicles na ay pwedeng i download QR CODE at ito ang code <?php
+session_start();
+require_once 'db_config.php';
+require_once 'functions.php';
+
+// Tiyaking tama ang path ng QR Code Library
+require_once 'qrlib/qrlib.php'; 
+
+check_login(); 
+
+if ($_SESSION['role'] !== 'admin') {
+    header("location: dashboard.php");
+    exit;
+}
+
+// ------------------------------------------
+// START: ACTIVE PAGE LOGIC - MODIFIED FOR DROPDOWN
+// ------------------------------------------
+$current_page = basename($_SERVER['PHP_SELF']);
+
+function is_active($page_name, $current_page) {
+    // Listahan ng mga pahina na nasa loob ng Management Tools dropdown
+    $admin_pages = [
+        'admin_manage_violations.php',
+        'admin_manage_vehicles.php',
+        'admin_manage_users.php',
+    ];
+    
+    // Check kung ang dropdown mismo ang kailangang i-highlight
+    if ($page_name === 'management_dropdown') {
+        return in_array($current_page, $admin_pages) ? 'active' : '';
+    }
+
+    // Check kung ang single page o ang item sa loob ng dropdown ay active
+    return ($page_name === $current_page) ? 'active' : '';
+}
+// ------------------------------------------
+// END: ACTIVE PAGE LOGIC
+// ------------------------------------------
+
+$status_message = "";
+$error_message = "";
+$vehicles = [];
+$vehicle_types = ['Motorcycle', 'tricycle', 'Service', 'Van', 'Truck', 'A.P.V. (Utility Vehicle)', 'Other'];
+$qr_code_dir = 'qrcodes/'; 
+
+// Tiyakin na mayroong 'qrcodes' folder
+if (!is_dir($qr_code_dir)) {
+    @mkdir($qr_code_dir, 0777, true); 
+}
+
+// Display status message from redirection
+if(isset($_GET['status'])) {
+    $status_message = htmlspecialchars($_GET['status']);
+}
+
+// ------------------------------------------
+// 1. Logic for Adding New Vehicle (MODIFIED)
+// ------------------------------------------
+if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['add_vehicle'])) {
+    // Kunin ang lahat ng data mula sa form
+    $owner_name = trim($_POST['owner_name']); 
+    $owner_address = trim($_POST['owner_address']);
+    $plate_number = trim($_POST['plate_number']);
+    $qr_code_data_val = trim($_POST['qr_code']); 
+    $contact_no = trim($_POST['contact_no']); 
+    $vehicle_type = trim($_POST['vehicle_type']); 
+    $make_model = trim($_POST['make_model']); 
+    $color = trim($_POST['color']); 
+    
+    // TINANGGAL: Hindi na kailangan ang $chassis_no at $engine_number dito.
+    
+    // PHP Validation 
+    if (empty($owner_name) || empty($owner_address) || empty($plate_number) || empty($qr_code_data_val) || empty($vehicle_type) || empty($contact_no)) {
+        $error_message = "Please fill in all required fields.";
+    } 
+    // NEW VALIDATION: Check for numbers in owner_name
+    elseif (preg_match('/[0-9]/', $owner_name)) {
+        $error_message = "Owner Name must only contain letters, spaces, and punctuation (e.g., comma, period, hyphen). Numbers are not allowed.";
+    }
+    elseif (strlen($contact_no) != 11 || !ctype_digit($contact_no)) {
+        $error_message = "Contact No must be exactly 11 digits and contain only numbers.";
+    } else {
+        // Tiyakin na hindi pa registered ang Plate Number o QR Code
+        $sql_check = "SELECT vehicle_id FROM vehicles WHERE plate_number = ? OR qr_code_data = ?";
+        if ($stmt_check = $conn->prepare($sql_check)) {
+            $stmt_check->bind_param("ss", $plate_number, $qr_code_data_val);
+            $stmt_check->execute();
+            $stmt_check->store_result();
+            
+            if ($stmt_check->num_rows > 0) {
+                $error_message = "Plate Number or QR Code is already registered.";
+            } else {
+                
+                // INAYOS: Tinanggal ang engine_number at chassis_number sa INSERT query
+                $sql_insert = "INSERT INTO vehicles (owner_name, owner_address, plate_number, qr_code_data, owner_contact_no, vehicle_type, make_model, vehicle_color, registered_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                
+                $registered_by = $_SESSION['user_id'] ?? 0; 
+
+                if ($stmt_insert = $conn->prepare($sql_insert)) {
+                    // INAYOS: 8 na 's' (para sa string fields) + 1 na 'i' (para sa registered_by) = 9 parameters
+                    $types = "ssssssssi"; 
+
+                    $stmt_insert->bind_param($types, 
+                        $owner_name, 
+                        $owner_address, 
+                        $plate_number, 
+                        $qr_code_data_val, 
+                        $contact_no, 
+                        $vehicle_type, 
+                        $make_model, 
+                        $color, 
+                        $registered_by 
+                    );
+                    
+                    if ($stmt_insert->execute()) {
+                        
+                        // --- QR CODE GENERATION LOGIC ---
+                        $qr_success_message = "";
+                        try {
+                            $file_name = $qr_code_data_val . '.png';
+                            $full_path = $qr_code_dir . $file_name;
+                            
+                            $root_path = dirname(dirname($_SERVER['PHP_SELF'])); 
+                            $base_url = rtrim("http://$_SERVER[HTTP_HOST]$root_path", '/') . '/'; 
+
+                            $qr_content_url = $base_url . "view_vehicle_info.php?qr=" . urlencode($qr_code_data_val);
+                            
+                            QRcode::png($qr_content_url, $full_path, QR_ECLEVEL_L, 10);
+                            $qr_success_message = "QR Code file: **" . $file_name . "** successfully saved.";
+
+                        } catch (Exception $e) {
+                             $qr_success_message = "WARNING: QR Code generation failed. Error: " . $e->getMessage();
+                        } catch (Error $e) {
+                             $qr_success_message = "WARNING: QR Code generation failed. Library not loaded. Error: " . $e->getMessage();
+                        }
+                        
+                        $status_message = "Vehicle registered successfully! " . $qr_success_message;
+                        header("location: admin_manage_vehicles.php?status=" . urlencode($status_message));
+                        exit;
+                    } else {
+                        $error_message = "Database error during registration: " . $stmt_insert->error;
+                    }
+                    $stmt_insert->close();
+                } else {
+                    $error_message = "SQL Prepare error: " . $conn->error;
+                }
+            }
+            $stmt_check->close();
+        }
+    }
+}
+
+
+// ------------------------------------------
+// 2. Fetch all registered vehicles for initial page load (if no AJAX search yet)
+// ------------------------------------------
+$search_term = $_GET['search'] ?? '';
+$search_param = '%' . $search_term . '%';
+$vehicles = [];
+
+// Base SQL Query
+$sql_fetch = "SELECT * FROM vehicles ";
+$params = [];
+$types = "";
+
+if (!empty($search_term)) {
+    // Search filter for Owner Name OR Plate Number
+    $sql_fetch .= "WHERE owner_name LIKE ? OR plate_number LIKE ? ";
+    $params[] = $search_param;
+    $params[] = $search_param;
+    $types = "ss"; 
+}
+
+$sql_fetch .= "ORDER BY vehicle_id DESC"; 
+
+if ($stmt_fetch = $conn->prepare($sql_fetch)) {
+    
+    // Bind parameters if search term is present
+    if (!empty($search_term)) {
+        // Tiyakin na tama ang pag-bind ng variable length parameters
+        $stmt_fetch->bind_param($types, ...$params);
+    }
+    
+    if ($stmt_fetch->execute()) {
+        $result_fetch = $stmt_fetch->get_result();
+        while ($row = $result_fetch->fetch_assoc()) {
+            $vehicles[] = $row;
+        }
+    } else {
+        $error_message = "Database query failed to fetch vehicles: " . $stmt_fetch->error;
+    }
+    $stmt_fetch->close();
+} else {
+    $error_message = "SQL Prepare error for fetch: " . $conn->error;
+}
+
+$conn->close();
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Registered Vehicles</title>
+    <link rel="stylesheet" href="style.css">
+    <style>
+        /* Base CSS styles here */
+        .form-section {
+            border: 1px solid #dcdcdc;
+            padding: 20px;
+            margin-bottom: 25px;
+            border-radius: 8px;
+            background-color: #f9f9f9;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.05);
+        }
+        .input-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+        }
+        .input-group.full-width {
+            grid-column: 1 / -1;
+        }
+        .input-group label {
+            display: block;
+            margin-bottom: 5px;
+            font-weight: bold;
+        }
+        .input-group input, .input-group select {
+            width: 100%;
+            padding: 10px;
+            border: 1px solid #ccc;
+            border-radius: 4px;
+            box-sizing: border-box;
+        }
+        /* ------------------------------------------- */
+        /* MODIFIED: TOGGLE FORM STYLES */
+        /* ------------------------------------------- */
+        #registration-form-container {
+            display: none; /* ITAGO ANG FORM AS DEFAULT */
+            margin-top: 30px; 
+        }
+        #vehicles-table-section {
+            display: block; /* IPRESENTA ANG TABLE AS DEFAULT */
+        }
+        .toggle-button {
+            background-color: #28a745; /* Green */
+            color: white;
+            padding: 12px 25px;
+            font-size: 1em;
+            margin-bottom: 20px;
+            border-radius: 5px;
+            cursor: pointer;
+            border: none;
+            font-weight: bold;
+        }
+        .toggle-button:hover {
+            background-color: #218838;
+        }
+        /* ... (Keep existing Toast Notification Styles) ... */
+        .toast-container {
+            position: fixed;
+            bottom: 20px; 
+            right: 20px; 
+            z-index: 1000; 
+            max-width: 350px;
+            width: 100%;
+        }
+        .toast-message {
+            padding: 15px;
+            border-radius: 8px;
+            margin-top: 10px;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+            transition: opacity 0.5s, transform 0.5s; 
+            opacity: 0; 
+            transform: translateY(100%); 
+        }
+        .toast-show {
+            opacity: 1;
+            transform: translateY(0);
+        }
+        .toast-message.success {
+            background-color: #d4edda;
+            color: #155724;
+            border: 1px solid #c3e6cb;
+            font-weight: bold;
+        }
+        .toast-message.error {
+            background-color: #f8d7da;
+            color: #721c24;
+            border: 1px solid #f5c6cb;
+            font-weight: bold;
+        }
+        
+        /* ------------------------------------------- */
+        /* START: DROPDOWN NAVIGATION STYLES */
+        /* ------------------------------------------- */
+
+        /* Ensure navbar links float correctly for the dropdown */
+        .navbar a {
+            float: left;
+            display: block;
+            color: white;
+            text-align: center;
+            padding: 14px 16px;
+            text-decoration: none;
+            font-size: 17px;
+        }
+        
+        /* Dropdown container */
+        .dropdown {
+            float: left;
+            overflow: hidden;
+        }
+
+        /* Dropdown button (the trigger) */
+        .dropdown .dropbtn {
+            font-size: 16px;
+            border: none;
+            outline: none;
+            color: white;
+            padding: 14px 16px;
+            background-color: inherit;
+            font-family: inherit;
+            margin: 0;
+            cursor: pointer;
+            display: flex; /* Para maging magkatabi ang text at arrow */
+            align-items: center;
+        }
+
+        /* Hover effect for standard links and the dropdown trigger */
+        .navbar a:hover, .dropdown:hover .dropbtn, .dropdown .dropbtn.active {
+            background-color: #555; 
+        }
+        
+        /* Dropdown content (the menu) */
+        .dropdown-content {
+            display: none;
+            position: absolute;
+            background-color: #f9f9f9;
+            min-width: 200px;
+            box-shadow: 0px 8px 16px 0px rgba(0,0,0,0.2);
+            z-index: 10; /* Tiyakin na nasa ibabaw ng ibang elements */
+            border-radius: 4px;
+        }
+
+        /* Links inside the dropdown */
+        .dropdown-content a {
+            float: none;
+            color: #333;
+            padding: 12px 16px;
+            text-decoration: none;
+            display: block;
+            text-align: left;
+        }
+
+        .dropdown-content a:hover {
+            background-color: #ddd;
+        }
+        
+        /* Highlight the active item inside the dropdown */
+        .dropdown-content a.active {
+            background-color: #007bff; /* Primary color */
+            color: white;
+            font-weight: bold;
+        }
+
+        /* Show the dropdown menu on hover */
+        .dropdown:hover .dropdown-content {
+            display: block;
+        }
+        /* ------------------------------------------- */
+        /* END: DROPDOWN NAVIGATION STYLES */
+        /* ------------------------------------------- */
+
+    </style>
+</head>
+<body>
+    <div class="navbar">
+        <div class="system-title"></div>
+        <a href="dashboard.php">🏠 Home</a> 
+        <a href="analytics.php">📈 Analytics</a> 
+		<a href="guard_scan.php">🚨 Pendings</a>
+		<a href="admin_manage_violations.php">⚠️ Violation</a>
+
+        <div class="dropdown">
+            <?php 
+                // Logic para i-highlight ang dropdown button kung ang page na ito o ang related pages ay active
+                $current_page = basename($_SERVER['PHP_SELF']);
+                $management_pages = ['guard_scan.php', 'admin_manage_violations.php', 'admin_manage_vehicles.php', 'admin_manage_users.php'];
+                $is_management_active = in_array($current_page, $management_pages) ? 'active-section' : '';
+            ?>
+            <button class="dropbtn <?php echo $is_management_active; ?>">
+                ⚙️ Admin Management
+            </button>
+            <div class="dropdown-content">
+                
+                
+                <a href="admin_manage_vehicles.php">🚗 Registered Vehicles</a>
+                <a href="admin_manage_users.php" class="active-dropdown"> 👤 System Users</a>
+            </div>
+        </div>
+        
+        <a href="logout.php" style="float: right;">🚨Logout</a>
+        <a href="guard_lookup.php" class="search-icon" style="float: right;">🔍 Information Details</a>
+    </div>
+
+    <div class="container content">
+        
+        <button id="toggle-form-btn" class="toggle-button" onclick="toggleForm()">
+            ➕ Register New Vehicle
+        </button>
+
+        <div id="vehicles-table-section">
+        
+            <h2 style="color: #007bff; border-bottom: 2px solid #007bff; padding-bottom: 5px;">🚗 Vehicles</h2>
+            
+            <div style="margin-bottom: 20px; display: flex; gap: 10px;">
+                <input type="text" id="search-input" placeholder="Plate Number or Owner Name " 
+                    value="<?php echo htmlspecialchars($search_term); ?>" 
+                    onkeyup="liveSearch()"
+                    style="padding: 10px; border: 1px solid #ccc; border-radius: 4px; flex-grow: 1;">
+                <button type="button" onclick="liveSearch()" style="background-color: #007bff; color: white; padding: 10px 15px;">🔍 Search</button>
+                <?php if (!empty($search_term)): ?>
+                    <a href="admin_manage_vehicles.php" style="text-decoration: none;">
+					
+                        <button type="button" style="background-color: #6c757d; color: white; padding: 10px 15px;">Clear Search</button>
+                    </a>
+                <?php endif; ?>
+            </div>
+            
+            <?php if (!empty($vehicles) || !empty($search_term)): ?>
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Plate No.</th>
+                            <th>Owner</th>
+                            <th>Type</th>
+                            <th>QR Code Data</th>
+                            <th>Reg. Date</th>
+                            <th>Action</th>
+                        </tr>
+                    </thead>
+                    <tbody id="vehicle-table-body">
+                        <?php 
+                        // I-display ang initial PHP results
+                        if (!empty($vehicles)):
+                            foreach ($vehicles as $v): 
+                                $qr_code_dir = 'qrcodes/';
+                        ?>
+                        <tr>
+                            <td><?php echo htmlspecialchars($v['plate_number'] ?? 'N/A'); ?></td>
+                            <td><?php echo htmlspecialchars($v['owner_name'] ?? 'N/A'); ?></td>
+                            <td><?php echo htmlspecialchars($v['vehicle_type'] ?? 'N/A'); ?></td>
+                            <td><?php echo htmlspecialchars($v['qr_code_data'] ?? 'N/A'); ?></td>
+                            
+                            <td><?php echo htmlspecialchars($v['registration_date']); ?></td>
+                            <td style="white-space: nowrap;">
+                                <a href="<?php echo $qr_code_dir . htmlspecialchars($v['qr_code_data'] ?? 'N/A') . '.png'; ?>" target="_blank">
+                                    <button style="background-color: #007bff; color: white;">View/Print QR</button>
+                                </a>
+                                <a href="edit_vehicle.php?id=<?php echo $v['vehicle_id']; ?>">
+                                    <button style="background-color: orange; color: white;">Edit</button>
+                                </a>
+                                <a href="delete_vehicle.php?id=<?php echo $v['vehicle_id']; ?>" onclick="return confirm('Are you sure you want to delete this vehicle (Plate: <?php echo $v['plate_number']; ?>)?');">
+                                    <button style="background-color: red; color: white;">Delete</button>
+                                </a>
+                            </td>
+                        </tr>
+                        <?php endforeach; 
+                        else:
+                            // INAYOS: Binawasan ng 2 ang colspan, ginawang 6
+                            echo "<tr><td colspan='6' style='text-align: center;'>"; 
+                            echo !empty($search_term) ? "No vehicles found matching the search term '{$search_term}'." : "No vehicles registered yet.";
+                            echo "</td></tr>";
+                        endif;
+                        ?>
+                    </tbody>
+                </table>
+            <?php endif; ?>
+        </div> 
+
+        <div id="registration-form-container">
+            <h2 style="color: #28a745; border-bottom: 2px solid #28a745; padding-bottom: 5px;">🚗 New Vehicle</h2>
+
+            <form action="admin_manage_vehicles.php" method="post" style="margin-bottom: 30px;">
+                <div class="form-section">
+                    
+                    <div class="input-grid">
+                        <div class="input-group">
+                            <label for="owner_name">Full Name:</label>
+                            <input type="text" name="owner_name" required pattern="[A-Za-z\s\.,\-]+" title="Owner Name should only contain letters, spaces, commas, periods, and hyphens." placeholder="  ">
+                        </div>
+                        <div class="input-group">
+                            <label for="contact_no">Contact No (11 Digits):</label>
+                            <input type="text" name="contact_no" required pattern="\d{11}" maxlength="11" title="Must be exactly 11 digits (e.g., 0917xxxxxxx)">
+                        </div>
+                        <div class="input-group full-width">
+                            <label for="owner_address">Address:</label>
+                            <input type="text" name="owner_address" required placeholder=" ">
+                        </div>
+                    </div>
+                </div>
+
+                <div class="form-section">
+                    
+                    <div class="input-grid">
+                        <div class="input-group">
+                            <label for="plate_number">Plate No.:</label>
+                            <input type="text" name="plate_number" required>
+                        </div>
+                        <div class="input-group">
+                            <label for="vehicle_type">Vehicle Type:</label>
+                            <select name="vehicle_type" required>
+                                <option value="">-- Select Type --</option>
+                                <?php foreach ($vehicle_types as $type): ?>
+                                    <option value="<?php echo htmlspecialchars($type); ?>"><?php echo htmlspecialchars($type); ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                        <div class="input-group">
+                            <label for="make_model">Make/Model:</label>
+                            <input type="text" name="make_model" required>
+                        </div>
+                        <div class="input-group">
+                            <label for="color">Color:</label>
+                            <input type="text" name="color" required>
+                        </div>
+                        <div class="input-group full-width"> 
+                            <label for="qr_code">QR Code Data (Unique ID):</label>
+                            <input type="text" name="qr_code" required placeholder="A unique identifier for the QR code (e.g., VIMS-2025-0001)">
+                        </div>
+                    </div>
+                </div>
+
+                <input type="submit" name="add_vehicle" value="Register Vehicle" style="padding: 15px; font-size: 1.1em;">
+            </form>
+        </div>
+
+
+    </div>
+        
+    <div class="toast-container">
+        <?php 
+        $message_content = !empty($error_message) ? $error_message : $status_message;
+        $message_class = !empty($error_message) ? 'error' : 'success';
+
+        if (!empty($message_content)): 
+        ?>
+            <div id="toastAlert" class="toast-message <?php echo $message_class; ?>">
+                <?php echo strip_tags($message_content, '<b><i><strong>'); ?>
+            </div>
+        <?php endif; ?>
+    </div>
+    
+    <script>
+    // --- JavaScript for Live Search (AJAX) ---
+    // Tatawagin ito sa bawat pag-type sa search box
+    function liveSearch() {
+        const searchInput = document.getElementById('search-input');
+        const searchTerm = searchInput.value;
+        const tableBody = document.getElementById('vehicle-table-body');
+        
+        if (!tableBody) return; 
+
+        // Ipakita ang loading state
+        // INAYOS: Binawasan ng 2 ang colspan, ginawang 6
+        tableBody.innerHTML = '<tr><td colspan="6" style="text-align: center;">Loading results...</td></tr>';
+        
+        // AJAX Request gamit ang Fetch API
+        // Ang request ay ipapadala sa fetch_vehicles_live.php
+        fetch('fetch_vehicles_live.php?search=' + encodeURIComponent(searchTerm))
+            .then(response => {
+                if (!response.ok) {
+                    throw new Error('Network response was not ok');
+                }
+                return response.text();
+            })
+            .then(data => {
+                // I-inject ang resulta (HTML rows) sa table body
+                tableBody.innerHTML = data;
+            })
+            .catch(error => {
+                console.error('Error during live search:', error);
+                // INAYOS: Binawasan ng 2 ang colspan, ginawang 6
+                tableBody.innerHTML = '<tr><td colspan="6" style="color: red; text-align: center;">Error loading data. Please check console for details.</td></tr>';
+            });
+    }
+
+    // --- JavaScript for Form Toggle and Scroll ---
+    function toggleForm() {
+        const formContainer = document.getElementById('registration-form-container');
+        const tableSection = document.getElementById('vehicles-table-section'); // Ang section ng table at search
+        const button = document.getElementById('toggle-form-btn');
+        
+        const isHidden = formContainer.style.display === "none" || formContainer.style.display === "";
+        
+        if (isHidden) {
+            // 1. SHOW Form / HIDE Table
+            formContainer.style.display = "block";
+            tableSection.style.display = "none"; // Itago ang table section
+            button.textContent = "⬅️ Back to Registered Vehicles";
+            button.style.backgroundColor = "#ffc107"; // Yellow/Orange
+            
+            formContainer.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            
+        } else {
+            // 2. HIDE Form / SHOW Table
+            formContainer.style.display = "none";
+            tableSection.style.display = "block"; // Ipakita ang table section
+            button.textContent = "➕ Register New Vehicle";
+            button.style.backgroundColor = "#28a745"; // Green
+
+            button.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+    }
+    
+    // --- JavaScript for Toast Notification and Error Check ---
+    document.addEventListener('DOMContentLoaded', function() {
+        const toast = document.getElementById('toastAlert');
+
+        if (toast) {
+            // 1. Ipakita ang toast
+            setTimeout(() => {
+                toast.classList.add('toast-show');
+            }, 100); 
+
+            // 2. Awtomatikong itago pagkatapos ng 5 segundo
+            setTimeout(() => {
+                toast.classList.remove('toast-show');
+                setTimeout(() => {
+                    toast.remove(); 
+                }, 600); 
+            }, 5000); 
+        }
+        
+        // ** Check for Error Messages on Load and Show Form **
+        // Kung may error, ipapakita ang form, itatago ang table, at mag-scroll pababa
+        <?php if (!empty($error_message)): ?>
+            const formContainer = document.getElementById('registration-form-container');
+            const tableSection = document.getElementById('vehicles-table-section'); 
+            const button = document.getElementById('toggle-form-btn');
+
+            if(formContainer && tableSection && button) {
+                 formContainer.style.display = "block";
+                 tableSection.style.display = "none"; 
+                 button.textContent = "⬅️ Back to Registered Vehicles";
+                 button.style.backgroundColor = "#ffc107";
+                 formContainer.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+        <?php endif; ?>
+    });
+    </script>
+</body>
+</html>
+
+
